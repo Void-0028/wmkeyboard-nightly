@@ -1,0 +1,174 @@
+name: Daily WM Keyboard Release
+
+on:
+  schedule:
+    # Runs every day at 00:00 UTC (05:30 IST)
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: wasi-master/wmkeyboard
+  GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx6g -Dorg.gradle.daemon=false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check latest upstream commit
+        id: upstream
+        run: |
+          set -euo pipefail
+          DATA=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${UPSTREAM_REPO}/commits/main")
+
+          python3 - <<'EOF' "$DATA" >> "$GITHUB_OUTPUT"
+          import json, sys
+          c = json.loads(sys.argv[1])
+          sha = c["sha"]
+          date = c["commit"]["committer"]["date"][:10].replace("-", ".")
+          msg = c["commit"]["message"].splitlines()[0]
+          print(f"HEAD_SHA={sha}")
+          print(f"SHORT_SHA={sha[:7]}")
+          print(f"BUILD_DATE={date}")
+          print(f"COMMIT_TITLE={msg}")
+          EOF
+
+      - name: Check if release already exists
+        id: check_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: nightly-${{ steps.upstream.outputs.BUILD_DATE }}-${{ steps.upstream.outputs.SHORT_SHA }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${{ steps.upstream.outputs.SHORT_SHA }}"
+          if gh release list --limit 100 --json tagName --jq '.[].tagName' | grep -q "${SHORT_SHA}$"; then
+            echo "Release for commit ${SHORT_SHA} already exists. Skipping."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "New commit ${SHORT_SHA} found. Building release APK..."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out upstream source
+        if: steps.check_release.outputs.exists == 'false'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ steps.upstream.outputs.HEAD_SHA }}
+          path: upstream
+
+      - name: Free disk space
+        if: steps.check_release.outputs.exists == 'false'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+
+      - name: Set up JDK 21
+        if: steps.check_release.outputs.exists == 'false'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        if: steps.check_release.outputs.exists == 'false'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Prepare signing keystore
+        if: steps.check_release.outputs.exists == 'false'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_BASE64}" ]; then
+            echo "Restoring signing keystore from secrets..."
+            echo "${KEYSTORE_BASE64}" | base64 -d > upstream/release.keystore
+            echo "RELEASE_STORE_PASSWORD=${RELEASE_STORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_ALIAS=${RELEASE_KEY_ALIAS}" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=${RELEASE_KEY_PASSWORD}" >> "$GITHUB_ENV"
+          else
+            echo "::warning::KEYSTORE_BASE64 not set; generating a temporary keystore. Set KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS, and RELEASE_KEY_PASSWORD secrets so daily builds can update cleanly over each other."
+            keytool -genkeypair -v \
+              -keystore upstream/release.keystore \
+              -alias nightly \
+              -keyalg RSA -keysize 2048 -validity 365 \
+              -storepass nightlypass -keypass nightlypass \
+              -dname "CN=WMKeyboard Nightly, O=Local, C=IN"
+            echo "RELEASE_STORE_PASSWORD=nightlypass" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_ALIAS=nightly" >> "$GITHUB_ENV"
+            echo "RELEASE_KEY_PASSWORD=nightlypass" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build EnRelease arm64-v8a APK
+        if: steps.check_release.outputs.exists == 'false'
+        working-directory: upstream
+        env:
+          RELEASE_STORE_FILE: release.keystore
+          RELEASE_STORE_PASSWORD: ${{ env.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ env.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ env.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew assembleEnRelease -PsplitApks=true --no-daemon
+
+      - name: Select arm64-v8a APK
+        if: steps.check_release.outputs.exists == 'false'
+        id: apk
+        env:
+          TAG: ${{ steps.check_release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          APK_PATH=$(find upstream/app/build/outputs/apk/en/release -type f -name '*arm64-v8a*.apk' | head -n 1 || true)
+          if [ -z "${APK_PATH}" ]; then
+            APK_PATH=$(find upstream/app/build/outputs/apk/en/release -type f -name '*.apk' | head -n 1 || true)
+          fi
+          if [ -z "${APK_PATH}" ]; then
+            echo "No release APK found!" >&2
+            find upstream/app/build/outputs/apk -maxdepth 4 >&2 || true
+            exit 1
+          fi
+          OUT_NAME="wmkeyboard-${TAG}-en-arm64-v8a.apk"
+          cp "${APK_PATH}" "dist/${OUT_NAME}"
+          ls -lh "dist/${OUT_NAME}"
+          echo "apk_file=dist/${OUT_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Wipe keystore
+        if: always()
+        run: rm -f upstream/release.keystore
+
+      - name: Publish new GitHub Release
+        if: steps.check_release.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.check_release.outputs.tag }}
+          APK_FILE: ${{ steps.apk.outputs.apk_file }}
+          HEAD_SHA: ${{ steps.upstream.outputs.HEAD_SHA }}
+          COMMIT_TITLE: ${{ steps.upstream.outputs.COMMIT_TITLE }}
+        run: |
+          set -euo pipefail
+          NOTES=$(cat <<EOF
+          Automated daily **release** build (R8-minified, ~35 MB) of **WM Keyboard** (\`en\`) for \`arm64-v8a\` devices.
+
+          - **Upstream repository:** [\`${UPSTREAM_REPO}\`](https://github.com/${UPSTREAM_REPO})
+          - **Commit:** [\`${HEAD_SHA:0:7}\`](https://github.com/${UPSTREAM_REPO}/commit/${HEAD_SHA}) — ${COMMIT_TITLE}
+          - **Variant:** English (\`assembleEnRelease -PsplitApks=true\`)
+
+          > Note: Each release is published under its own unique tag and never overwrites previous releases.
+          EOF
+          )
+
+          gh release create "${TAG}" "${APK_FILE}" \
+            --title "WM Keyboard ${TAG} (arm64-v8a)" \
+            --notes "${NOTES}" \
+            --latest
