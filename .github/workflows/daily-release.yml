@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           SHORT_SHA="${{ steps.upstream.outputs.SHORT_SHA }}"
-          if gh release list --limit 100 --json tagName --jq '.[].tagName' | grep -q "${SHORT_SHA}$"; then
+          if gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName --jq '.[].tagName' | grep -q "${SHORT_SHA}$"; then
             echo "Release for commit ${SHORT_SHA} already exists. Skipping."
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
@@ -169,6 +169,7 @@ jobs:
           )
 
           gh release create "${TAG}" "${APK_FILE}" \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "WM Keyboard ${TAG} (arm64-v8a)" \
             --notes "${NOTES}" \
             --latest
